@@ -1,5 +1,7 @@
 # Clip
 
+$\color{red}{\text{WARNING: NOT TESTED ON AMD GPUs!}}$
+
 Instant replay and screen recorder that lives in the tray. Each audio source gets its own track.
 
 Build: `cargo build --release`, then run `target\release\clip.exe`. Needs FFmpeg
