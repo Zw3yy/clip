@@ -1,0 +1,57 @@
+# Clip settings. After editing, right-click the tray icon > Restart to apply.
+
+# Where files go. Empty = your Videos\Clip folder.
+# Use single quotes for paths: 'D:\Clips'
+output_dir = ''
+
+# How many seconds "Save replay" keeps, and the most RAM the buffer may use.
+# If the RAM limit is reached first, replays are shorter.
+replay_seconds = 120
+max_buffer_mb = 1024
+
+[hotkeys]
+# Modifiers: Ctrl, Alt, Shift, Win. Keys: A-Z, 0-9, F1-F24, Insert, Home, PageUp...
+save_replay = "Ctrl+Alt+F10"
+toggle_recording = "Ctrl+Alt+F9"
+overlay = "Ctrl+Alt+Z"
+
+[video]
+monitor = 0             # 0 = first monitor
+fps = 60
+codec = "h264"          # "h264" plays everywhere; "hevc" is better quality per MB
+bitrate_mbps = 50       # 120 s at 50 Mbps is about 750 MB of RAM
+show_cursor = true
+
+[audio]
+bitrate_kbps = 320
+# Most players only play the first track. Set to true to add an extra first
+# track with everything mixed together, before the separate ones.
+mixed_first_track = false
+
+# One [[audio.tracks]] block per separate track, in order. Sources:
+#   "system"             everything you hear
+#   "mic"                default microphone
+#   "mic:Part Of Name"   a specific microphone
+#   "app:Discord.exe"    only that program
+#   "except:Discord.exe" everything except that program
+[[audio.tracks]]
+name = "Desktop"
+source = "system"
+
+[[audio.tracks]]
+name = "Microphone"
+source = "mic"
+
+# Example: game and Discord on separate tracks. Use these instead of "system":
+# [[audio.tracks]]
+# name = "Game"
+# source = "except:Discord.exe"
+#
+# [[audio.tracks]]
+# name = "Discord"
+# source = "app:Discord.exe"
+
+[misc]
+ffmpeg = 'ffmpeg'       # path to ffmpeg.exe, or just ffmpeg if it is in PATH
+sounds = true           # play a sound when saving or starting/stopping a recording
+notifications = true    # show a message in the upper left corner for the same events
