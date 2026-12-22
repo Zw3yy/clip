@@ -78,6 +78,15 @@ impl std::fmt::Display for Hotkey {
     }
 }
 
+pub fn taken_message(key: &str) -> String {
+    crate::tf!(
+        "{} is already used by another program.",
+        "{} já é usado por outro programa.",
+        "{} ya lo usa otro programa.",
+        key
+    )
+}
+
 /// Listens for the next key combination. Reads the keyboard directly, because the GUI
 /// toolkit doesn't report some keys (Win, PrintScreen) and turns others into commands.
 pub struct Listener {
@@ -112,9 +121,14 @@ impl Listener {
         // A very quick press may already be released again.
         let key = Hotkey { mods: if now.0 == 0 { before } else { now }, vk };
         Some(if key.blocks_typing() {
-            Err(format!("{key} needs Ctrl, Alt or Win with it."))
+            Err(crate::tf!(
+                "{} needs Ctrl, Alt or Win with it.",
+                "{} precisa de Ctrl, Alt ou Win junto.",
+                "{} necesita Ctrl, Alt o Win junto.",
+                key
+            ))
         } else if !key.is_free() {
-            Err(format!("{key} is already used by another program."))
+            Err(taken_message(&key.to_string()))
         } else {
             Ok(key)
         })

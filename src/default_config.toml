@@ -1,4 +1,5 @@
-# Clip settings. After editing, right-click the tray icon > Restart to apply.
+# Clip settings. Easier from the overlay: Settings. After editing this file,
+# right-click the tray icon > Restart to apply.
 
 # Where files go. Empty = your Videos\Clip folder.
 # Use single quotes for paths: 'D:\Clips'
@@ -55,3 +56,4 @@ source = "mic"
 ffmpeg = 'ffmpeg'       # path to ffmpeg.exe, or just ffmpeg if it is in PATH
 sounds = true           # play a sound when saving or starting/stopping a recording
 notifications = true    # show a message in the upper left corner for the same events
+language = 'auto'       # 'auto' follows Windows; or 'en', 'pt' (Brazilian Portuguese), 'es'

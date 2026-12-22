@@ -94,11 +94,13 @@ impl Source {
     pub fn label(&self) -> String {
         let stem = |exe: &str| exe.trim_end_matches(".exe").to_string();
         match self {
-            Source::System => "Desktop".into(),
-            Source::Mic(None) => "Microphone".into(),
+            Source::System => crate::t!("Desktop", "Áudio do desktop", "Audio del escritorio").into(),
+            Source::Mic(None) => crate::t!("Microphone", "Microfone", "Micrófono").into(),
             Source::Mic(Some(name)) => name.clone(),
             Source::App(exe) => stem(exe),
-            Source::Except(exe) => format!("Desktop without {}", stem(exe)),
+            Source::Except(exe) => {
+                crate::tf!("Desktop without {}", "Desktop sem {}", "Escritorio sin {}", stem(exe))
+            }
         }
     }
 
@@ -121,12 +123,35 @@ pub struct Settings {
     pub codec: Codec,
     pub output_dir: String,
     pub replay_seconds: u64,
+    pub max_buffer_mb: usize,
     pub bitrate_mbps: u32,
+    pub fps: u32,
+    pub show_cursor: bool,
+    pub audio_kbps: u32,
+    pub mixed_first_track: bool,
     pub tracks: Vec<Option<Track>>, // none = empty slot
     pub hotkeys: Hotkeys,
+    pub language: String,
+    pub sounds: bool,
+    pub notifications: bool,
 }
 
+pub const LANGUAGES: [&str; 4] = ["auto", "en", "pt", "es"];
+
 impl Settings {
+    /// whether going from `self` to `new` needs capture restarted; the rest the
+    /// recorder can pick up while running
+    pub fn needs_restart(&self, new: &Settings) -> bool {
+        let light = |s: &Settings| Settings {
+            language: String::new(),
+            sounds: false,
+            notifications: false,
+            tracks: s.tracks.iter().flatten().cloned().map(Some).collect(),
+            ..s.clone()
+        };
+        light(self) != light(new)
+    }
+
     /// updates the text of a settings file, keeping comments and everything else.
     pub fn write_into(&self, text: &str) -> Result<String, String> {
         fn set(table: &mut Item, key: &str, v: impl Into<Value>) {
@@ -134,7 +159,8 @@ impl Settings {
             if let Some(old) = table.get(key).and_then(Item::as_value) {
                 let same_text = old.as_str().is_some() && old.as_str() == v.as_str();
                 let same_number = old.as_integer().is_some() && old.as_integer() == v.as_integer();
-                if same_text || same_number {
+                let same_bool = old.as_bool().is_some() && old.as_bool() == v.as_bool();
+                if same_text || same_number || same_bool {
                     return; // keeps the way it was written
                 }
                 *v.decor_mut() = old.decor().clone(); // keeps the comment after the value
@@ -145,9 +171,19 @@ impl Settings {
         let root = doc.as_item_mut();
         set(root, "output_dir", &self.output_dir);
         set(root, "replay_seconds", self.replay_seconds as i64);
-        set(&mut root["misc"], "ffmpeg", &self.ffmpeg);
-        set(&mut root["video"], "codec", if self.codec == Codec::H264 { "h264" } else { "hevc" });
-        set(&mut root["video"], "bitrate_mbps", self.bitrate_mbps as i64);
+        set(root, "max_buffer_mb", self.max_buffer_mb as i64);
+        let misc = &mut root["misc"];
+        set(misc, "ffmpeg", &self.ffmpeg);
+        set(misc, "sounds", self.sounds);
+        set(misc, "notifications", self.notifications);
+        set(misc, "language", &self.language);
+        let video = &mut root["video"];
+        set(video, "codec", if self.codec == Codec::H264 { "h264" } else { "hevc" });
+        set(video, "bitrate_mbps", self.bitrate_mbps as i64);
+        set(video, "fps", self.fps as i64);
+        set(video, "show_cursor", self.show_cursor);
+        set(&mut root["audio"], "bitrate_kbps", self.audio_kbps as i64);
+        set(&mut root["audio"], "mixed_first_track", self.mixed_first_track);
 
         let keys = &mut root["hotkeys"];
         set(keys, "save_replay", &self.hotkeys.save_replay);
@@ -189,6 +225,12 @@ pub struct Misc {
     pub sounds: bool,
     #[serde(default = "yes")] // missing in older settings files
     pub notifications: bool,
+    #[serde(default = "auto")]
+    pub language: String,
+}
+
+fn auto() -> String {
+    "auto".into()
 }
 
 fn yes() -> bool {
@@ -215,6 +257,9 @@ impl Config {
         if c.video.fps == 0 || c.video.bitrate_mbps == 0 || c.replay_seconds == 0 {
             return Err("fps, bitrate_mbps and replay_seconds must be above 0".into());
         }
+        if !LANGUAGES.contains(&c.misc.language.as_str()) {
+            return Err(format!("language must be one of {LANGUAGES:?}"));
+        }
         Ok(c)
     }
 
@@ -232,9 +277,17 @@ impl Config {
             codec: self.video.codec,
             output_dir: self.output_dir.clone(),
             replay_seconds: self.replay_seconds,
+            max_buffer_mb: self.max_buffer_mb,
             bitrate_mbps: self.video.bitrate_mbps,
+            fps: self.video.fps,
+            show_cursor: self.video.show_cursor,
+            audio_kbps: self.audio.bitrate_kbps,
+            mixed_first_track: self.audio.mixed_first_track,
             tracks: self.audio.tracks.iter().cloned().map(Some).collect(),
             hotkeys: self.hotkeys.clone(),
+            language: self.misc.language.clone(),
+            sounds: self.misc.sounds,
+            notifications: self.misc.notifications,
         }
     }
 
@@ -271,7 +324,12 @@ mod tests {
             codec: Codec::Hevc,
             output_dir: r"D:\Clips".into(),
             replay_seconds: 45,
+            max_buffer_mb: 2048,
             bitrate_mbps: 80,
+            fps: 120,
+            show_cursor: false,
+            audio_kbps: 192,
+            mixed_first_track: true,
             tracks: vec![
                 track(Source::Except("Discord.exe".into())),
                 None,
@@ -283,6 +341,9 @@ mod tests {
                 toggle_recording: "Alt+Insert".into(),
                 overlay: "Ctrl+Shift+O".into(),
             },
+            language: "es".into(),
+            sounds: false,
+            notifications: false,
         };
         let text = s.write_into(DEFAULT).unwrap();
         let mut want = s.clone();
@@ -300,12 +361,31 @@ mod tests {
 
     #[test]
     fn older_settings_files_still_load() {
-        let newer = |l: &&str| !l.starts_with("overlay =") && !l.starts_with("notifications =");
-        let old: Vec<&str> = DEFAULT.lines().filter(newer).collect();
-        assert_eq!(old.len(), DEFAULT.lines().count() - 2);
-        let c = Config::parse(&old.join("\n")).unwrap();
+        let newer = ["overlay =", "notifications =", "language ="];
+        let old: Vec<&str> = DEFAULT.lines().filter(|l| !newer.iter().any(|n| l.starts_with(n))).collect();
+        assert_eq!(old.len(), DEFAULT.lines().count() - 3);
+        let old = old.join("\n");
+        let c = Config::parse(&old).unwrap();
         assert_eq!(c.hotkeys.overlay, "Ctrl+Alt+Z");
         assert!(c.misc.notifications);
+        assert_eq!(c.misc.language, "auto");
+        // and the overlay can add what is missing
+        let s = Settings { language: "pt".into(), ..c.settings() };
+        assert_eq!(Config::parse(&s.write_into(&old).unwrap()).unwrap().misc.language, "pt");
+    }
+
+    #[test]
+    fn what_needs_a_restart() {
+        let s = Config::parse(DEFAULT).unwrap().settings();
+        let light = Settings { language: "es".into(), sounds: false, notifications: false, ..s.clone() };
+        assert!(!s.needs_restart(&light));
+        let mut padded = s.clone();
+        padded.tracks.push(None);
+        assert!(!s.needs_restart(&padded));
+        assert!(s.needs_restart(&Settings { fps: 30, ..s.clone() }));
+        assert!(s.needs_restart(&Settings { show_cursor: false, ..s.clone() }));
+        let bad = DEFAULT.replace("language = 'auto'", "language = 'fr'");
+        assert!(Config::parse(&bad).is_err());
     }
 
     #[test]

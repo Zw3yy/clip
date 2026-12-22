@@ -4,6 +4,8 @@ mod audio;
 mod config;
 mod engine;
 mod hotkey;
+#[macro_use]
+mod lang;
 mod overlay;
 mod ring;
 mod toast;
@@ -62,6 +64,9 @@ const AUTOSTART: usize = 6;
 pub const RESTART: usize = 7;
 const QUIT: usize = 8;
 const OVERLAY: usize = 9;
+/// The overlay applied settings that don't need a restart: language, sounds, notifications.
+pub const RELOAD: usize = 10;
+const OVERLAY_SETTINGS: usize = 11;
 
 const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 
@@ -145,6 +150,7 @@ pub fn error_box(msg: &str) {
 }
 
 fn main() {
+    lang::init("auto"); // until the settings are read
     // "clip.exe save" etc. control the running instance (shortcuts, Stream Deck...).
     if let Some(arg) = std::env::args().nth(1) {
         let cmd = match arg.as_str() {
@@ -153,8 +159,12 @@ fn main() {
             "replay" => REPLAY,
             "quit" => QUIT,
             "overlay" => OVERLAY,
-            "overlay-window" => return overlay::run(), // started by toggle_overlay
-            _ => return error_box("Usage: clip.exe [save | record | replay | overlay | quit]"),
+            // started by toggle_overlay
+            "overlay-window" => return overlay::run(std::env::args().nth(2).as_deref() == Some("settings")),
+            _ => {
+                let usage = t!("Usage", "Uso", "Uso");
+                return error_box(&format!("{usage}: clip.exe [save | record | replay | overlay | quit]"));
+            }
         };
         match unsafe { FindWindowW(CLASS, None) } {
             Ok(w) => {
@@ -181,13 +191,19 @@ fn main() {
     let cfg = match Config::load(&settings) {
         Ok(c) => c,
         Err(e) => {
-            error_box(&format!("There is a problem in the settings file:\n{}\n\n{e}", settings.display()));
+            let problem = t!(
+                "There is a problem in the settings file:",
+                "Há um problema no arquivo de configurações:",
+                "Hay un problema en el archivo de configuración:"
+            );
+            error_box(&format!("{problem}\n{}\n\n{e}", settings.display()));
             open_settings();
             return;
         }
     };
+    lang::init(&cfg.misc.language);
     if let Err(e) = run(cfg, mutex.unwrap_or_default(), first_run) {
-        error_box(&format!("Clip could not start: {e}"));
+        error_box(&tf!("Clip could not start: {}", "O Clip não pôde iniciar: {}", "Clip no pudo iniciar: {}", e));
     }
 }
 
@@ -234,8 +250,13 @@ fn run(cfg: Config, mutex: HANDLE, first_run: bool) -> windows::core::Result<()>
         if first_run && let Some(e) = engine() {
             toast::show(toast::Notice {
                 kind: toast::Kind::Saved,
-                title: "Clip is running".into(),
-                detail: format!("{} opens the overlay. Clip stays in the tray.", e.cfg.hotkeys.overlay),
+                title: t!("Clip is running", "O Clip está aberto", "Clip está funcionando").into(),
+                detail: tf!(
+                    "{} opens the overlay. Clip stays in the tray.",
+                    "{} abre o overlay. O Clip fica na bandeja do sistema.",
+                    "{} abre el overlay. Clip se queda en la bandeja del sistema.",
+                    e.cfg.hotkeys.overlay
+                ),
             });
         }
         SetTimer(Some(hwnd), 1, 1000, None);
@@ -257,7 +278,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     match msg {
         WM_HOTKEY | WM_COMMAND => command(hwnd, wp.0 & 0xffff),
         WM_TRAY => match lp.0 as u32 {
-            WM_LBUTTONUP => toggle_overlay(),
+            WM_LBUTTONUP => toggle_overlay(false),
             WM_RBUTTONUP => menu(hwnd),
             _ => {}
         },
@@ -285,7 +306,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             if let Some(e) = engine()
                 && let Some(latest) = e.take_notices().pop()
             {
-                if e.cfg.misc.notifications {
+                if e.notifications() {
                     toast::show(latest);
                 } else if latest.kind == toast::Kind::Problem {
                     tray(hwnd, NIM_MODIFY, Some(&format!("{}: {}", latest.title, latest.detail)));
@@ -331,7 +352,17 @@ fn command(hwnd: HWND, cmd: usize) {
             shell_open(&HSTRING::from(e.dir.as_path()), &HSTRING::new());
         }
         SETTINGS => open_settings(),
-        OVERLAY => toggle_overlay(),
+        OVERLAY => toggle_overlay(false),
+        OVERLAY_SETTINGS => {
+            close_overlay();
+            toggle_overlay(true);
+        }
+        RELOAD => {
+            if let Ok(cfg) = Config::load(&settings_path()) {
+                lang::init(&cfg.misc.language);
+                e.set_preferences(&cfg.misc);
+            }
+        }
         AUTOSTART => set_autostart(!autostart()),
         RESTART | QUIT => {
             e.shutdown();
@@ -367,11 +398,16 @@ fn register_hotkeys(hwnd: HWND, keys: &Hotkeys) -> Vec<String> {
     let mut problems = Vec::new();
     for (id, text) in [(SAVE, &keys.save_replay), (RECORD, &keys.toggle_recording), (OVERLAY, &keys.overlay)] {
         let Some(key) = Hotkey::parse(text) else {
-            problems.push(format!("Unknown hotkey \"{text}\" in settings."));
+            problems.push(tf!(
+                "Unknown hotkey \"{}\" in settings.",
+                "Atalho desconhecido nas configurações: \"{}\".",
+                "Atajo desconocido en la configuración: \"{}\".",
+                text
+            ));
             continue;
         };
         if unsafe { RegisterHotKey(Some(hwnd), id as i32, key.mods | MOD_NOREPEAT, key.vk) }.is_err() {
-            problems.push(format!("{text} is already used by another program."));
+            problems.push(hotkey::taken_message(text));
         }
     }
     problems
@@ -393,12 +429,16 @@ fn close_overlay() -> bool {
     true
 }
 
-fn toggle_overlay() {
+fn toggle_overlay(settings: bool) {
     if close_overlay() {
         return;
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Ok(child) = std::process::Command::new(exe).arg("overlay-window").spawn()
+    let mut overlay = std::process::Command::new(std::env::current_exe().unwrap_or_default());
+    overlay.arg("overlay-window");
+    if settings {
+        overlay.arg("settings");
+    }
+    if let Ok(child) = overlay.spawn()
     {
         // Windows only lets it take focus if we, who got the key press, agree.
         let _ = unsafe { AllowSetForegroundWindow(child.id()) };
@@ -418,19 +458,25 @@ fn open_settings() {
 fn menu(hwnd: HWND) {
     let Some(e) = engine() else { return };
     let check = |on| if on { MF_CHECKED } else { MF_UNCHECKED };
-    let record = if e.recording_since().is_some() { "Stop recording" } else { "Start recording" };
+    let record = if e.recording_since().is_some() {
+        t!("Stop recording", "Parar gravação", "Detener grabación")
+    } else {
+        t!("Start recording", "Iniciar gravação", "Iniciar grabación")
+    };
+    let keys = &e.cfg.hotkeys;
     let items = [
-        (SAVE, format!("Save replay\t{}", e.cfg.hotkeys.save_replay), MF_STRING),
-        (RECORD, format!("{record}\t{}", e.cfg.hotkeys.toggle_recording), MF_STRING),
-        (REPLAY, "Replay buffer on".into(), check(e.replay_on())),
+        (SAVE, format!("{}\t{}", t!("Save replay", "Salvar replay", "Guardar repetición"), keys.save_replay), MF_STRING),
+        (RECORD, format!("{record}\t{}", keys.toggle_recording), MF_STRING),
+        (REPLAY, t!("Replay buffer on", "Buffer de replay ligado", "Búfer de repetición activado").into(), check(e.replay_on())),
         (0, String::new(), MF_SEPARATOR),
-        (OVERLAY, format!("Open overlay\t{}", e.cfg.hotkeys.overlay), MF_STRING),
-        (FOLDER, "Open clips folder".into(), MF_STRING),
-        (SETTINGS, "Edit settings file".into(), MF_STRING),
-        (AUTOSTART, "Start with Windows".into(), check(autostart())),
+        (OVERLAY, format!("{}\t{}", t!("Open overlay", "Abrir overlay", "Abrir overlay"), keys.overlay), MF_STRING),
+        (FOLDER, t!("Open clips folder", "Abrir pasta dos clipes", "Abrir carpeta de clips").into(), MF_STRING),
+        (OVERLAY_SETTINGS, t!("Settings", "Configurações", "Configuración").into(), MF_STRING),
+        (SETTINGS, t!("Edit settings file", "Editar arquivo de configurações", "Editar archivo de configuración").into(), MF_STRING),
+        (AUTOSTART, t!("Start with Windows", "Iniciar com o Windows", "Iniciar con Windows").into(), check(autostart())),
         (0, String::new(), MF_SEPARATOR),
-        (RESTART, "Restart (apply settings)".into(), MF_STRING),
-        (QUIT, "Quit".into(), MF_STRING),
+        (RESTART, t!("Restart (apply settings)", "Reiniciar (aplicar configurações)", "Reiniciar (aplicar configuración)").into(), MF_STRING),
+        (QUIT, t!("Quit", "Sair", "Salir").into(), MF_STRING),
     ];
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
@@ -457,11 +503,15 @@ fn tray(hwnd: HWND, action: NOTIFY_ICON_MESSAGE, balloon: Option<&str>) {
     let (icon, tip) = match e.recording_since() {
         Some(t) => {
             let s = t.elapsed().as_secs();
-            (2, format!("Clip: recording {}:{:02}", s / 60, s % 60))
+            let time = format!("{}:{:02}", s / 60, s % 60);
+            (2, tf!("Clip: recording {}", "Clip: gravando {}", "Clip: grabando {}", time))
         }
-        None if !e.replay_on() => (0, "Clip: replay buffer off".into()),
-        None if !e.capturing() => (0, "Clip: starting capture...".into()),
-        None => (1, format!("Clip: replay ready ({} MB in memory)", e.buffer_mb())),
+        None if !e.replay_on() => (0, t!("Clip: replay buffer off", "Clip: buffer de replay desligado", "Clip: búfer de repetición desactivado").into()),
+        None if !e.capturing() => (0, t!("Clip: starting capture...", "Clip: iniciando captura...", "Clip: iniciando captura...").into()),
+        None => {
+            let mb = e.buffer_mb();
+            (1, tf!("Clip: replay ready ({} MB in memory)", "Clip: replay pronto ({} MB na memória)", "Clip: repetición lista ({} MB en memoria)", mb))
+        }
     };
     let mut d = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -497,11 +547,11 @@ fn make_icon(bgr: [u8; 3]) -> windows::core::Result<HICON> {
     unsafe { CreateIcon(None, N, N, 1, 32, mask.as_ptr(), px.as_ptr()) }
 }
 
-fn autostart() -> bool {
+pub fn autostart() -> bool {
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Clip"), RRF_RT_REG_SZ, None, None, None) }.is_ok()
 }
 
-fn set_autostart(on: bool) {
+pub fn set_autostart(on: bool) {
     unsafe {
         if !on {
             let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Clip"));

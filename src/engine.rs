@@ -1,6 +1,7 @@
 //! Runs ffmpeg for capture + encoding, keeps the replay buffer, and writes files.
 use crate::audio::{self, Epoch, Pipe};
-use crate::config::{Codec, Config, ffmpeg_path};
+use crate::config::{Codec, Config, Misc, ffmpeg_path};
+use crate::{t, tf};
 use crate::log;
 use crate::toast::{Kind, Notice};
 use crate::ring::{PACKET, Ring, Segment};
@@ -21,6 +22,8 @@ use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_
 /// silent track arrives later than that, so capture would lose frames. Encoding video with
 /// timestamps this much too early (corrected before muxing) keeps it from being paused.
 const VIDEO_SHIFT: f64 = 0.5;
+/// The start of recordings' file names, in each language. Others are replays.
+pub const RECORDING: [&str; 3] = ["Recording", "Gravação", "Grabación"];
 /// How long the newest moments need to get through ffmpeg into the buffer.
 const PIPELINE_DELAY: Duration = Duration::from_millis(800);
 
@@ -33,6 +36,9 @@ pub struct Engine {
     child: Mutex<Option<Child>>,
     last_output: Mutex<Instant>,
     notices: Mutex<Vec<Notice>>,
+    /// Can change while running; the rest of `cfg` needs a restart.
+    sounds: AtomicBool,
+    notifications: AtomicBool,
 }
 
 struct State {
@@ -50,7 +56,6 @@ impl Engine {
     pub fn start(cfg: Config, dir: PathBuf, replay_on: bool) -> Arc<Engine> {
         let ring = Ring::new(Duration::from_secs(cfg.replay_seconds), cfg.max_buffer_mb << 20);
         let engine = Arc::new(Engine {
-            cfg,
             dir,
             state: Mutex::new(State { ring, recording: None }),
             replay_on: AtomicBool::new(replay_on),
@@ -58,6 +63,9 @@ impl Engine {
             child: Mutex::new(None),
             last_output: Mutex::new(Instant::now()),
             notices: Mutex::new(Vec::new()),
+            sounds: AtomicBool::new(cfg.misc.sounds),
+            notifications: AtomicBool::new(cfg.misc.notifications),
+            cfg,
         });
         let e = engine.clone();
         thread::spawn(move || e.supervise());
@@ -76,6 +84,13 @@ impl Engine {
     pub fn capturing(&self) -> bool {
         self.child.lock().unwrap().is_some()
     }
+    pub fn notifications(&self) -> bool {
+        self.notifications.load(Relaxed)
+    }
+    pub fn set_preferences(&self, misc: &Misc) {
+        self.sounds.store(misc.sounds, Relaxed);
+        self.notifications.store(misc.notifications, Relaxed);
+    }
     pub fn take_notices(&self) -> Vec<Notice> {
         std::mem::take(&mut self.notices.lock().unwrap())
     }
@@ -93,7 +108,7 @@ impl Engine {
         self.notify(Kind::Saved, title, path.file_name().unwrap_or_default().to_string_lossy().into());
     }
     fn beep(&self) {
-        if self.cfg.misc.sounds {
+        if self.sounds.load(Relaxed) {
             crate::beep();
         }
     }
@@ -132,12 +147,16 @@ impl Engine {
             thread::sleep(PIPELINE_DELAY);
             let segments = e.state.lock().unwrap().ring.snapshot(Instant::now());
             if segments.is_empty() || !e.replay_on() {
-                return e.problem("Nothing to save", "The replay buffer is empty.".into());
+                return e.problem(
+                    t!("Nothing to save", "Nada para salvar", "Nada que guardar"),
+                    t!("The replay buffer is empty.", "O buffer de replay está vazio.", "El búfer de repetición está vacío.")
+                        .into(),
+                );
             }
-            let path = e.new_file("Replay");
+            let path = e.new_file(t!("Replay", "Replay", "Repetición"));
             match e.remux(&path, false, segments.into_iter()) {
-                Ok(()) => e.saved("Replay saved", &path),
-                Err(err) => e.problem("Saving the replay failed", err),
+                Ok(()) => e.saved(t!("Replay saved", "Replay salvo", "Repetición guardada"), &path),
+                Err(err) => e.problem(t!("Saving the replay failed", "Não foi possível salvar o replay", "No se pudo guardar la repetición"), err),
             }
         });
     }
@@ -155,16 +174,19 @@ impl Engine {
         }
         let (tx, rx) = channel::<Segment>();
         let e = self.clone();
-        let path = self.new_file("Recording");
+        let path = self.new_file(RECORDING[crate::lang::current() as usize]);
         let writer = thread::spawn(move || {
             // Wait for data first, so failed captures don't leave empty files.
             let Ok(first) = rx.recv() else {
-                return e.problem("Recording stopped", "Nothing was recorded.".into());
+                return e.problem(
+                    t!("Recording stopped", "Gravação parada", "Grabación detenida"),
+                    t!("Nothing was recorded.", "Nada foi gravado.", "No se grabó nada.").into(),
+                );
             };
             match e.remux(&path, true, std::iter::once(first).chain(rx.iter())) {
-                Ok(()) => e.saved("Recording saved", &path),
+                Ok(()) => e.saved(t!("Recording saved", "Gravação salva", "Grabación guardada"), &path),
                 Err(err) => {
-                    e.problem("Recording failed", err);
+                    e.problem(t!("Recording failed", "A gravação falhou", "La grabación falló"), err);
                     // Show as stopped, unless a newer recording has already begun.
                     let mut st = e.state.lock().unwrap();
                     let me = thread::current().id();
@@ -176,8 +198,9 @@ impl Engine {
         });
         self.state.lock().unwrap().recording = Some(Recording { tx, writer, started: Instant::now() });
         self.beep();
-        let stop = format!("{} to stop", self.cfg.hotkeys.toggle_recording);
-        self.notify(Kind::Recording, "Recording started", stop);
+        let key = &self.cfg.hotkeys.toggle_recording;
+        let stop = tf!("{} to stop", "{} para parar", "{} para detener", key);
+        self.notify(Kind::Recording, t!("Recording started", "Gravação iniciada", "Grabación iniciada"), stop);
     }
 
     /// Stops the recording, if any, and waits until its file is complete.
@@ -205,6 +228,7 @@ impl Engine {
     }
 
     fn new_file(&self, kind: &str) -> PathBuf {
+        // Kept to the language at the time; the overlay knows all of them.
         let t = unsafe { GetLocalTime() };
         let base = format!(
             "{kind} {:04}-{:02}-{:02} {:02}-{:02}-{:02}",
@@ -242,7 +266,9 @@ impl Engine {
         }
         c.args(["-movflags", if live { "+hybrid_fragmented" } else { "+faststart" }]);
         c.arg("-n").arg(path).stdin(Stdio::piped()).stdout(Stdio::null());
-        let mut child = c.spawn().map_err(|e| format!("could not start ffmpeg: {e}"))?;
+        let mut child = c.spawn().map_err(|e| {
+            tf!("Could not start FFmpeg: {}", "Não foi possível abrir o FFmpeg: {}", "No se pudo abrir FFmpeg: {}", e)
+        })?;
         let mut stdin = child.stdin.take().unwrap();
         let mut written = Ok(());
         for s in segments {
@@ -254,7 +280,12 @@ impl Engine {
         drop(stdin);
         let status = child.wait().map_err(|e| e.to_string())?;
         if !status.success() || written.is_err() {
-            return Err("ffmpeg could not write the file (see clip.log). Is the disk full?".into());
+            return Err(t!(
+                "FFmpeg could not write the file (see clip.log). Is the disk full?",
+                "O FFmpeg não conseguiu gravar o arquivo (veja clip.log). O disco está cheio?",
+                "FFmpeg no pudo escribir el archivo (ver clip.log). ¿El disco está lleno?"
+            )
+            .into());
         }
         Ok(())
     }
@@ -295,12 +326,19 @@ impl Engine {
             let no_ffmpeg = result.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
             if no_ffmpeg {
                 if failures == 1 {
-                    let help = "Clip needs it to record. In a terminal, run: winget install Gyan.FFmpeg";
-                    self.problem("FFmpeg not found", format!("{help}\nOr choose ffmpeg.exe in the overlay."));
+                    let help = t!(
+                        "Clip needs it to record. In a terminal, run: winget install Gyan.FFmpeg\nOr choose ffmpeg.exe in the overlay settings.",
+                        "O Clip precisa dele para gravar. Num terminal, rode: winget install Gyan.FFmpeg\nOu escolha o ffmpeg.exe nas configurações do overlay.",
+                        "Clip lo necesita para grabar. En una terminal, ejecuta: winget install Gyan.FFmpeg\nO elige ffmpeg.exe en la configuración del overlay."
+                    );
+                    self.problem(t!("FFmpeg not found", "FFmpeg não encontrado", "FFmpeg no encontrado"), help.into());
                 }
             } else if failures == 3 {
-                let why = result.err().map_or("see clip.log".into(), |e| e.to_string());
-                self.problem("Screen capture keeps failing", format!("{why}. Still retrying."));
+                let why = result.err().map_or("clip.log".into(), |e| e.to_string());
+                self.problem(
+                    t!("Screen capture keeps failing", "A captura de tela continua falhando", "La captura de pantalla sigue fallando"),
+                    tf!("{}. Still retrying.", "{}. Tentando de novo.", "{}. Reintentando.", why),
+                );
             }
             thread::sleep(Duration::from_millis(if failures < 3 { 300 } else { 5000 }));
         }
@@ -319,7 +357,10 @@ impl Engine {
         let mut child = self
             .capture_command(&pipes, epoch, first)
             .spawn()
-            .map_err(|e| std::io::Error::new(e.kind(), format!("could not start ffmpeg: {e}")))?;
+            .map_err(|e| {
+                let text = tf!("Could not start FFmpeg: {}", "Não foi possível abrir o FFmpeg: {}", "No se pudo abrir FFmpeg: {}", e);
+                std::io::Error::new(e.kind(), text)
+            })?;
         let mut stdout = child.stdout.take().unwrap();
         *self.last_output.lock().unwrap() = Instant::now();
         *self.child.lock().unwrap() = Some(child);

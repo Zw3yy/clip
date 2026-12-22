@@ -1,0 +1,3 @@
+# the C runtime inside the .exe, so it runs on pcs without the visual C++ redist, voidlauncher installs it
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
