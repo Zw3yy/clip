@@ -1,6 +1,6 @@
 # Clip
 
-$\color{red}{\text{WARNING: NOT TESTED ON AMD GPUs!}}$
+$\color{red}{\text{WARNING: NOT TESTED ON AMD HARDWARE!}}$
 
 Instant replay and screen recorder that lives in the tray. Each audio source gets its own track.
 
